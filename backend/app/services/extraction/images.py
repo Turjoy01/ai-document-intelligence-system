@@ -49,7 +49,9 @@ def extract_image_frames(
                 try:
                     oriented = ImageOps.exif_transpose(frame.convert("RGB"))
                     dpi_info = frame.info.get("dpi", (300, 300))
-                    source_dpi = int(dpi_info[0]) if isinstance(dpi_info, tuple) and dpi_info else 300
+                    source_dpi = (
+                        int(dpi_info[0]) if isinstance(dpi_info, tuple) and dpi_info else 300
+                    )
                     arr = np.array(oriented)
                     bgr = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
                     ocr_res = ocr_engine.recognize(
@@ -108,7 +110,8 @@ def render_image_frame_png(
         oriented = ImageOps.exif_transpose(img.convert("RGB"))
         if oriented.width > width:
             ratio = width / oriented.width
-            oriented = oriented.resize((width, max(1, int(oriented.height * ratio))), Image.Resampling.LANCZOS)
+            new_size = (width, max(1, int(oriented.height * ratio)))
+            oriented = oriented.resize(new_size, Image.Resampling.LANCZOS)
         buf = io.BytesIO()
         oriented.save(buf, format="PNG")
         return buf.getvalue()

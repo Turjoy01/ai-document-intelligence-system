@@ -1,6 +1,6 @@
 from datetime import datetime
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel
@@ -95,3 +95,15 @@ class DocumentPageItem(BaseModel):
 class DocumentPagesResponse(BaseModel):
     items: list[DocumentPageItem]
     next_cursor: str | None = None
+
+
+class ReprocessRequest(BaseModel):
+    from_stage: Literal["auto", "extract_text", "ai_extract", "validate", "index"] = "auto"
+    force_ocr: bool = False
+
+
+class ReprocessResponse(BaseModel):
+    document_id: UUID
+    status: DocStatus
+    from_stage: str
+    attempts: int

@@ -92,10 +92,18 @@ class TesseractEngine(OcrEngine):
     ) -> OcrResult:
         processed, is_blank, warnings = preprocess_for_ocr(image_bgr, source_dpi=source_dpi)
         if is_blank:
-            return OcrResult(text="", confidence=None, quality_score=1.0, is_blank=True, warnings=warnings)
+            return OcrResult(
+                text="",
+                confidence=None,
+                quality_score=1.0,
+                is_blank=True,
+                warnings=warnings,
+            )
 
         try:
-            best_text, best_conf = self._run_psm(processed, langs=langs, psm=6, timeout_sec=timeout_sec)
+            best_text, best_conf = self._run_psm(
+                processed, langs=langs, psm=6, timeout_sec=timeout_sec
+            )
             if best_conf < 50.0:
                 for psm in (4, 11):
                     text_alt, conf_alt = self._run_psm(

@@ -95,7 +95,14 @@ def sniff_file(path: Path, original_filename: str) -> SniffResult:
         if mime in ("image/jpeg", "image/png", "image/tiff"):
             detected_kind = FileKind.IMAGE
             detected_mime = mime
-        elif mime == "application/zip" and _is_xlsx_zip(path):
+        elif (
+            mime
+            in (
+                "application/zip",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+            and _is_xlsx_zip(path)
+        ):
             detected_kind = FileKind.XLSX
             detected_mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         elif mime in _ARCHIVE_MIMES or mime == "application/zip":

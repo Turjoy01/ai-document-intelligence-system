@@ -1,5 +1,6 @@
 import time
 from pathlib import Path
+from typing import Any, cast
 
 import cv2
 import fitz
@@ -23,14 +24,13 @@ def _extract_blocks_text(page: fitz.Page) -> str:
     return "\n".join(str(b[4]).strip() for b in text_blocks)
 
 
-def _render_page_bgr(page: fitz.Page, dpi: int) -> np.ndarray:
+def _render_page_bgr(page: fitz.Page, dpi: int) -> np.ndarray[Any, Any]:
     scale = dpi / 72.0
     pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
     try:
         arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
-        if pix.n == 3:
-            return cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
-        return cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR)
+        code = cv2.COLOR_RGB2BGR if pix.n == 3 else cv2.COLOR_GRAY2BGR
+        return cast(np.ndarray[Any, Any], cv2.cvtColor(arr, code))
     finally:
         del pix
 
@@ -44,7 +44,7 @@ def extract_pdf_chunk(
     settings: Settings,
     force_ocr: bool = False,
 ) -> list[ExtractedPage]:
-    """Extract text for 1-based inclusive [start_page, end_page] without retaining document pages."""
+    """Extract text for 1-based inclusive [start_page, end_page] without retaining pages."""
     try:
         doc = fitz.open(path)
     except Exception as exc:

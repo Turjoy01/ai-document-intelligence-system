@@ -1,4 +1,5 @@
 import io
+import os
 import zipfile
 from pathlib import Path
 
@@ -76,4 +77,4 @@ async def test_stream_upload_enforces_max_bytes(tmp_path: Path) -> None:
     upload = UploadFile(filename="big.csv", file=io.BytesIO(b"a" * 2048))
     with pytest.raises(FileTooLargeError):
         await stream_upload_to_storage(upload, tmp_path, max_bytes=1024)
-    assert list(tmp_path.iterdir()) == []
+    assert os.listdir(tmp_path) == []

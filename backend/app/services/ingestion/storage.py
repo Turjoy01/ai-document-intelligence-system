@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import os
 import uuid
@@ -35,14 +36,24 @@ def delete_blob(storage_dir: str | Path, storage_key: str) -> None:
         path.unlink()
 
 
+def _write_chunk(path: Path, data: bytes) -> None:
+    with open(path, "ab") as out:
+        out.write(data)
+
+
+def _cleanup_tmp(path: Path) -> None:
+    if os.path.exists(path):
+        os.remove(path)
+
+
 async def stream_upload_to_storage(
     upload: UploadFile,
     storage_dir: str | Path,
     max_bytes: int,
 ) -> StoredBlob:
-    """Stream an UploadFile to a UUID-keyed blob on disk while computing sha256 and enforcing size."""
+    """Stream an UploadFile to a UUID-keyed blob, hashing and enforcing max_bytes."""
     root = Path(storage_dir)
-    root.mkdir(parents=True, exist_ok=True)
+    await asyncio.to_thread(os.makedirs, root, exist_ok=True)
     storage_key = uuid.uuid4().hex
     tmp_path = root / f".tmp_{storage_key}"
     final_path = root / storage_key
@@ -50,19 +61,17 @@ async def stream_upload_to_storage(
     hasher = hashlib.sha256()
     total = 0
     try:
-        with tmp_path.open("wb") as out:
-            while chunk := await upload.read(_CHUNK_BYTES):
-                total += len(chunk)
-                if total > max_bytes:
-                    raise FileTooLargeError(
-                        f"File exceeds maximum allowed size of {max_bytes // (1024 * 1024)} MB"
-                    )
-                hasher.update(chunk)
-                out.write(chunk)
-        os.replace(tmp_path, final_path)
+        while chunk := await upload.read(_CHUNK_BYTES):
+            total += len(chunk)
+            if total > max_bytes:
+                raise FileTooLargeError(
+                    f"File exceeds maximum allowed size of {max_bytes // (1024 * 1024)} MB"
+                )
+            hasher.update(chunk)
+            await asyncio.to_thread(_write_chunk, tmp_path, chunk)
+        await asyncio.to_thread(os.replace, tmp_path, final_path)
     except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
+        await asyncio.to_thread(_cleanup_tmp, tmp_path)
         raise
 
     return StoredBlob(

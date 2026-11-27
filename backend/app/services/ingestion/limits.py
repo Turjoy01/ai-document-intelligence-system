@@ -15,7 +15,7 @@ def inspect_pdf_limits(path: Path, max_pages: int) -> int:
     try:
         if doc.needs_pass:
             raise EncryptedFileError("PDF is password-protected")
-        page_count = doc.page_count
+        page_count = int(doc.page_count)
         if page_count == 0:
             raise CorruptedFileError("PDF contains zero pages")
         if page_count > max_pages:

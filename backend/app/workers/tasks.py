@@ -1,10 +1,12 @@
+import asyncio
 import logging
 import time
 import uuid
 from datetime import UTC, datetime
+from decimal import Decimal
 
 from celery import chord, group
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.core.config import get_settings
@@ -14,11 +16,22 @@ from app.db.models import (
     Document,
     DocumentPage,
     FileKind,
+    Invoice,
+    InvoiceLineItem,
+    IssueSeverity,
     PageSource,
     ProcessingEvent,
+    ReviewStatus,
     StageStatus,
+    ValidationIssue,
 )
 from app.db.session import SyncSessionLocal
+from app.services.ai import (
+    ProcessedInvoice,
+    extract_invoice_span,
+    extract_invoices_from_spreadsheet,
+    get_llm_provider,
+)
 from app.services.extraction import (
     ExtractedPage,
     TesseractEngine,
@@ -27,7 +40,11 @@ from app.services.extraction import (
     extract_pdf_chunk,
     parse_spreadsheet,
 )
+from app.services.extraction.segmenter import PageInput, segment_pages
 from app.services.ingestion import inspect_pdf_limits, resolve_blob_path
+from app.services.search.chunking import build_invoice_summary_text, chunk_page_text
+from app.services.search.embeddings import get_embedding_provider
+from app.services.search.qdrant_store import QdrantPointInput, QdrantStore, build_point_id
 from app.workers.celery_app import celery_app
 
 logger = logging.getLogger(__name__)
@@ -131,11 +148,11 @@ def orchestrate_document(document_id: str, force_ocr: bool = False) -> None:
     with SyncSessionLocal() as db:
         doc = db.get(Document, doc_uuid)
         if doc is None:
-            logger.warning("Document not found for orchestration", extra={"document_id": document_id})
+            logger.warning("Document not found", extra={"document_id": document_id})
             return
         doc.status = DocStatus.PROCESSING
         doc.current_stage = "extract_text"
-        doc.progress = 5
+        doc.progress = Decimal(5)
         doc.attempts += 1
         doc.started_at = doc.started_at or now
         doc.error_code = None
@@ -165,10 +182,12 @@ def orchestrate_document(document_id: str, force_ocr: bool = False) -> None:
                 doc = db.get(Document, doc_uuid)
                 if doc is not None:
                     doc.page_count = len(pages)
-                    doc.progress = 45
+                    doc.progress = Decimal(45)
                     db.commit()
             dur = int((time.perf_counter() - t0) * 1000)
-            _record_event(doc_uuid, "extract_text", StageStatus.SUCCEEDED, chunk_idx=0, duration_ms=dur)
+            _record_event(
+                doc_uuid, "extract_text", StageStatus.SUCCEEDED, chunk_idx=0, duration_ms=dur
+            )
             finalize_extraction.delay(None, document_id)
             return
 
@@ -197,7 +216,7 @@ def orchestrate_document(document_id: str, force_ocr: bool = False) -> None:
         )
         _fail_document(doc_uuid, exc.error_code, exc.detail, "extract_text")
     except Exception as exc:
-        logger.exception("Unexpected error during orchestration", extra={"document_id": document_id})
+        logger.exception("Unexpected orchestration error", extra={"document_id": document_id})
         _fail_document(doc_uuid, "CORRUPTED_FILE", str(exc), "extract_text")
 
 
@@ -253,11 +272,14 @@ def extract_text_chunk(
 
     with SyncSessionLocal() as db:
         done_count = db.scalar(
-            select(func.count()).select_from(DocumentPage).where(DocumentPage.document_id == doc_uuid)
+            select(func.count())
+            .select_from(DocumentPage)
+            .where(DocumentPage.document_id == doc_uuid)
         ) or 0
         doc = db.get(Document, doc_uuid)
         if doc is not None and page_count > 0:
-            doc.progress = min(45, round(5 + 40 * (done_count / page_count), 2))
+            pct = min(45.0, round(5.0 + 40.0 * (done_count / page_count), 2))
+            doc.progress = Decimal(str(pct))
         db.add(
             ProcessingEvent(
                 document_id=doc_uuid,
@@ -286,7 +308,9 @@ def finalize_extraction(_chunk_results: object, document_id: str) -> None:
             return
 
         total_pages = db.scalar(
-            select(func.count()).select_from(DocumentPage).where(DocumentPage.document_id == doc_uuid)
+            select(func.count())
+            .select_from(DocumentPage)
+            .where(DocumentPage.document_id == doc_uuid)
         ) or 0
         failed_pages = db.scalar(
             select(func.count())
@@ -302,7 +326,10 @@ def finalize_extraction(_chunk_results: object, document_id: str) -> None:
         has_warnings = db.scalar(
             select(func.count())
             .select_from(DocumentPage)
-            .where(DocumentPage.document_id == doc_uuid, func.jsonb_array_length(DocumentPage.warnings) > 0)
+            .where(
+                DocumentPage.document_id == doc_uuid,
+                func.jsonb_array_length(DocumentPage.warnings) > 0,
+            )
         ) or 0
 
         if total_pages == 0 or (failed_pages / total_pages) > settings.max_failed_page_ratio:
@@ -324,22 +351,500 @@ def finalize_extraction(_chunk_results: object, document_id: str) -> None:
             return
 
         doc.ocr_ms = int(ocr_duration)
-        doc.progress = 100
-        doc.status = (
-            DocStatus.COMPLETED_WITH_ISSUES
-            if (failed_pages > 0 or has_warnings > 0)
-            else DocStatus.COMPLETED
-        )
-        doc.finished_at = now
-        if doc.started_at is not None:
-            doc.total_ms = int((now - doc.started_at).total_seconds() * 1000)
+        doc.progress = Decimal(45)
+        doc.current_stage = "segment"
         db.add(
             ProcessingEvent(
                 document_id=doc_uuid,
                 stage="extract_text",
                 status=StageStatus.SUCCEEDED,
                 message=f"Extracted {total_pages} pages ({failed_pages} failed)",
-                duration_ms=doc.total_ms,
+                duration_ms=int((now - doc.started_at).total_seconds() * 1000)
+                if doc.started_at
+                else None,
             )
         )
         db.commit()
+
+    segment_document.delay(document_id)
+
+
+def _upsert_processed_invoice(doc_uuid: uuid.UUID, proc: ProcessedInvoice) -> uuid.UUID:
+    settings = get_settings()
+    has_err = any(i.severity == IssueSeverity.ERROR for i in proc.issues)
+    req_missing = any(
+        v is None
+        for v in (proc.invoice_number, proc.invoice_date, proc.supplier_name, proc.total)
+    )
+    needs_rev = (
+        has_err
+        or req_missing
+        or float(proc.overall_confidence) < settings.review_conf_threshold
+        or proc.segmentation_uncertain
+    )
+    rev_status = ReviewStatus.NEEDS_REVIEW if needs_rev else ReviewStatus.AUTO_OK
+
+    stmt = pg_insert(Invoice).values(
+        document_id=doc_uuid,
+        span_index=proc.span_index,
+        page_start=proc.page_start,
+        page_end=proc.page_end,
+        sheet_name=proc.sheet_name,
+        invoice_number=proc.invoice_number,
+        invoice_number_norm=proc.invoice_number_norm,
+        invoice_date=proc.invoice_date,
+        due_date=proc.due_date,
+        supplier_name=proc.supplier_name,
+        supplier_norm=proc.supplier_norm,
+        customer_name=proc.customer_name,
+        currency=proc.currency,
+        subtotal=proc.subtotal,
+        tax=proc.tax,
+        discount=proc.discount,
+        other_charges=proc.other_charges,
+        total=proc.total,
+        extraction_method=proc.extraction_method,
+        overall_confidence=proc.overall_confidence,
+        review_status=rev_status,
+        field_meta=proc.field_meta,
+        raw_llm_output=proc.raw_llm_output,
+        segmentation_uncertain=proc.segmentation_uncertain,
+    )
+    stmt = stmt.on_conflict_do_update(
+        index_elements=["document_id", "span_index"],
+        set_={
+            "page_start": stmt.excluded.page_start,
+            "page_end": stmt.excluded.page_end,
+            "sheet_name": stmt.excluded.sheet_name,
+            "invoice_number": stmt.excluded.invoice_number,
+            "invoice_number_norm": stmt.excluded.invoice_number_norm,
+            "invoice_date": stmt.excluded.invoice_date,
+            "due_date": stmt.excluded.due_date,
+            "supplier_name": stmt.excluded.supplier_name,
+            "supplier_norm": stmt.excluded.supplier_norm,
+            "customer_name": stmt.excluded.customer_name,
+            "currency": stmt.excluded.currency,
+            "subtotal": stmt.excluded.subtotal,
+            "tax": stmt.excluded.tax,
+            "discount": stmt.excluded.discount,
+            "other_charges": stmt.excluded.other_charges,
+            "total": stmt.excluded.total,
+            "extraction_method": stmt.excluded.extraction_method,
+            "overall_confidence": stmt.excluded.overall_confidence,
+            "review_status": stmt.excluded.review_status,
+            "field_meta": stmt.excluded.field_meta,
+            "raw_llm_output": stmt.excluded.raw_llm_output,
+            "segmentation_uncertain": stmt.excluded.segmentation_uncertain,
+        },
+    ).returning(Invoice.id)
+
+    with SyncSessionLocal() as db:
+        inv_id = db.execute(stmt).scalar_one()
+        db.execute(delete(InvoiceLineItem).where(InvoiceLineItem.invoice_id == inv_id))
+        for li in proc.line_items:
+            db.add(
+                InvoiceLineItem(
+                    invoice_id=inv_id,
+                    line_no=li.line_no,
+                    description=li.description,
+                    quantity=li.quantity,
+                    unit_price=li.unit_price,
+                    amount=li.amount,
+                    tax_rate=li.tax_rate,
+                    meta={
+                        "confidence": str(li.confidence) if li.confidence is not None else None,
+                        "evidence": li.evidence,
+                    },
+                )
+            )
+        db.execute(
+            delete(ValidationIssue).where(
+                ValidationIssue.invoice_id == inv_id,
+                ValidationIssue.rule_code == "EVIDENCE_NOT_FOUND",
+            )
+        )
+        for iss in proc.issues:
+            db.add(
+                ValidationIssue(
+                    document_id=doc_uuid,
+                    invoice_id=inv_id,
+                    rule_code=iss.rule_code,
+                    severity=iss.severity,
+                    field=iss.field,
+                    message=iss.message,
+                )
+            )
+        db.commit()
+    return inv_id
+
+
+@celery_app.task(name="app.workers.tasks.segment_document")
+def segment_document(document_id: str) -> None:
+    settings = get_settings()
+    doc_uuid = uuid.UUID(document_id)
+    t0 = time.perf_counter()
+
+    with SyncSessionLocal() as db:
+        doc = db.get(Document, doc_uuid)
+        if doc is None or doc.status == DocStatus.FAILED:
+            return
+        kind = doc.kind
+        storage_key = doc.storage_key
+        page_rows = db.scalars(
+            select(DocumentPage)
+            .where(DocumentPage.document_id == doc_uuid)
+            .order_by(DocumentPage.page_number)
+        ).all()
+        page_inputs = [PageInput(page_number=p.page_number, text=p.text or "") for p in page_rows]
+
+    if kind in (FileKind.XLSX, FileKind.XLS, FileKind.CSV):
+        dur = int((time.perf_counter() - t0) * 1000)
+        _record_event(doc_uuid, "segment", StageStatus.SKIPPED, duration_ms=dur)
+        ai_extract_spreadsheet.apply_async(args=[document_id, storage_key, kind.value], queue="ai")
+        return
+
+    provider = get_llm_provider(settings)
+    spans = asyncio.run(segment_pages(page_inputs, llm_provider=provider))
+    if not spans:
+        _fail_document(doc_uuid, "NO_TEXT_FOUND", "No pages available for segmentation", "segment")
+        return
+
+    dur = int((time.perf_counter() - t0) * 1000)
+    with SyncSessionLocal() as db:
+        doc = db.get(Document, doc_uuid)
+        if doc is not None:
+            doc.current_stage = "ai_extract"
+            doc.progress = Decimal(50)
+            db.add(
+                ProcessingEvent(
+                    document_id=doc_uuid,
+                    stage="segment",
+                    status=StageStatus.SUCCEEDED,
+                    message=f"Segmented into {len(spans)} invoice span(s)",
+                    duration_ms=dur,
+                )
+            )
+            db.commit()
+
+    span_tasks = [
+        ai_extract_span_task.s(
+            document_id, s.span_index, s.page_start, s.page_end, s.uncertain, len(spans)
+        ).set(queue="ai")
+        for s in spans
+    ]
+    chord(group(span_tasks))(finalize_ai_extraction.s(document_id).set(queue="default"))
+
+
+@celery_app.task(
+    name="app.workers.tasks.ai_extract_spreadsheet",
+    queue="ai",
+    bind=True,
+    max_retries=2,
+    default_retry_delay=5,
+)
+def ai_extract_spreadsheet(
+    self: object, document_id: str, storage_key: str, kind_value: str
+) -> None:
+    settings = get_settings()
+    doc_uuid = uuid.UUID(document_id)
+    t0 = time.perf_counter()
+    blob_path = resolve_blob_path(settings.storage_dir, storage_key)
+    pages = parse_spreadsheet(
+        blob_path,
+        FileKind(kind_value),
+        max_sheets=settings.max_sheets,
+        max_rows=settings.max_sheet_rows,
+    )
+    provider = get_llm_provider(settings)
+    processed = asyncio.run(extract_invoices_from_spreadsheet(pages, llm_provider=provider))
+    for proc in processed:
+        _upsert_processed_invoice(doc_uuid, proc)
+
+    dur = int((time.perf_counter() - t0) * 1000)
+    _record_event(
+        doc_uuid,
+        "ai_extract",
+        StageStatus.SUCCEEDED,
+        message=f"Extracted {len(processed)} invoice(s) from spreadsheet",
+        duration_ms=dur,
+    )
+    finalize_ai_extraction([dur], document_id)
+
+
+@celery_app.task(
+    name="app.workers.tasks.ai_extract_span_task",
+    queue="ai",
+    bind=True,
+    max_retries=3,
+    default_retry_delay=5,
+)
+def ai_extract_span_task(
+    self: object,
+    document_id: str,
+    span_index: int,
+    page_start: int,
+    page_end: int,
+    segmentation_uncertain: bool,
+    total_spans: int,
+) -> int:
+    settings = get_settings()
+    doc_uuid = uuid.UUID(document_id)
+    t0 = time.perf_counter()
+
+    with SyncSessionLocal() as db:
+        rows = db.scalars(
+            select(DocumentPage)
+            .where(
+                DocumentPage.document_id == doc_uuid,
+                DocumentPage.page_number >= page_start,
+                DocumentPage.page_number <= page_end,
+            )
+            .order_by(DocumentPage.page_number)
+        ).all()
+        pages = [
+            ExtractedPage(
+                page_number=r.page_number,
+                source=r.source,
+                text=r.text or "",
+                char_count=r.char_count,
+                quality_score=float(r.quality_score or 1.0),
+                duration_ms=r.duration_ms or 0,
+                sheet_name=r.sheet_name,
+                ocr_confidence=float(r.ocr_confidence) if r.ocr_confidence is not None else None,
+                warnings=list(r.warnings or []),
+            )
+            for r in rows
+        ]
+
+    provider = get_llm_provider(settings)
+    try:
+        proc = asyncio.run(
+            extract_invoice_span(
+                pages,
+                span_index=span_index,
+                llm_provider=provider,
+                settings=settings,
+                segmentation_uncertain=segmentation_uncertain,
+            )
+        )
+        _upsert_processed_invoice(doc_uuid, proc)
+    except DocIntError as exc:
+        retries = getattr(getattr(self, "request", None), "retries", 0)
+        max_r = getattr(self, "max_retries", 3)
+        if retries < max_r and exc.error_code in ("LLM_RATE_LIMITED", "LLM_UNAVAILABLE"):
+            retry_fn = getattr(self, "retry", None)
+            if callable(retry_fn):
+                raise retry_fn(exc=exc, countdown=2**retries) from exc
+        _record_event(
+            doc_uuid,
+            "ai_extract",
+            StageStatus.FAILED,
+            chunk_idx=span_index,
+            message=f"{exc.error_code}: {exc.detail[:200]}",
+        )
+        fallback = ProcessedInvoice(
+            span_index=span_index,
+            page_start=page_start,
+            page_end=page_end,
+            sheet_name=None,
+            invoice_number=None,
+            invoice_number_norm=None,
+            invoice_date=None,
+            due_date=None,
+            supplier_name=None,
+            supplier_norm=None,
+            customer_name=None,
+            currency=None,
+            subtotal=None,
+            tax=None,
+            discount=None,
+            other_charges=None,
+            total=None,
+            extraction_method=provider.provider_name,
+            overall_confidence=Decimal(0),
+            field_meta={},
+            raw_llm_output={"error": exc.error_code, "detail": exc.detail},
+            segmentation_uncertain=True,
+        )
+        _upsert_processed_invoice(doc_uuid, fallback)
+        return int((time.perf_counter() - t0) * 1000)
+
+    dur = int((time.perf_counter() - t0) * 1000)
+    with SyncSessionLocal() as db:
+        doc = db.get(Document, doc_uuid)
+        if doc is not None and total_spans > 0:
+            done_inv = db.scalar(
+                select(func.count()).select_from(Invoice).where(Invoice.document_id == doc_uuid)
+            ) or 0
+            doc.progress = Decimal(str(min(80.0, round(50 + 30 * (done_inv / total_spans), 2))))
+        db.add(
+            ProcessingEvent(
+                document_id=doc_uuid,
+                stage="ai_extract",
+                chunk_idx=span_index,
+                status=StageStatus.SUCCEEDED,
+                duration_ms=dur,
+                meta={"page_start": page_start, "page_end": page_end},
+            )
+        )
+        db.commit()
+    return dur
+
+
+@celery_app.task(name="app.workers.tasks.finalize_ai_extraction")
+def finalize_ai_extraction(span_durations: list[int] | None, document_id: str) -> None:
+    doc_uuid = uuid.UUID(document_id)
+    now = datetime.now(UTC)
+
+    with SyncSessionLocal() as db:
+        doc = db.get(Document, doc_uuid)
+        if doc is None or doc.status == DocStatus.FAILED:
+            return
+
+        needs_rev_count = db.scalar(
+            select(func.count())
+            .select_from(Invoice)
+            .where(Invoice.document_id == doc_uuid, Invoice.review_status == ReviewStatus.NEEDS_REVIEW)
+        ) or 0
+        warn_count = db.scalar(
+            select(func.count())
+            .select_from(ValidationIssue)
+            .where(ValidationIssue.document_id == doc_uuid)
+        ) or 0
+
+        doc.ai_ms = sum(span_durations) if span_durations else 0
+        doc.progress = Decimal(100)
+        doc.current_stage = "completed"
+        if needs_rev_count > 0:
+            doc.status = DocStatus.NEEDS_REVIEW
+        elif warn_count > 0:
+            doc.status = DocStatus.COMPLETED_WITH_ISSUES
+        else:
+            doc.status = DocStatus.COMPLETED
+        doc.finished_at = now
+        if doc.started_at is not None:
+            doc.total_ms = int((now - doc.started_at).total_seconds() * 1000)
+        db.commit()
+
+    index_document.delay(document_id)
+
+
+@celery_app.task(
+    name="app.workers.tasks.index_document",
+    bind=True,
+    max_retries=3,
+    default_retry_delay=15,
+)
+def index_document(self: object, document_id: str) -> dict[str, int]:
+    """Chunk pages and invoice summaries, embed with e5 passage prefix, and upsert to Qdrant."""
+    settings = get_settings()
+    doc_uuid = uuid.UUID(document_id)
+    t0 = time.perf_counter()
+
+    with SyncSessionLocal() as db:
+        doc = db.get(Document, doc_uuid)
+        if doc is None:
+            return {"points": 0}
+        pages = list(
+            db.scalars(
+                select(DocumentPage)
+                .where(DocumentPage.document_id == doc_uuid)
+                .order_by(DocumentPage.page_number.asc())
+            ).all()
+        )
+        invoices = list(
+            db.scalars(select(Invoice).where(Invoice.document_id == doc_uuid)).all()
+        )
+        doc.current_stage = "index"
+        db.commit()
+
+    texts: list[str] = []
+    meta_rows: list[tuple[str, dict[str, object]]] = []
+
+    for page in pages:
+        if not page.text:
+            continue
+        for chunk in chunk_page_text(page.text):
+            pid = build_point_id(doc_uuid, "page", f"{page.page_number}:{chunk.chunk_index}")
+            texts.append(chunk.text)
+            meta_rows.append(
+                (
+                    pid,
+                    {
+                        "document_id": str(doc_uuid),
+                        "invoice_id": None,
+                        "chunk_type": "page",
+                        "page_number": page.page_number,
+                        "text_preview": chunk.text[:300],
+                    },
+                )
+            )
+
+    for inv in invoices:
+        summary_text = build_invoice_summary_text(
+            {
+                "invoice_number": inv.invoice_number,
+                "supplier_name": inv.supplier_name,
+                "customer_name": inv.customer_name,
+                "invoice_date": inv.invoice_date.isoformat() if inv.invoice_date else None,
+                "currency": inv.currency,
+                "total": str(inv.total) if inv.total is not None else None,
+            }
+        )
+        pid = build_point_id(doc_uuid, "invoice_summary", str(inv.id))
+        texts.append(summary_text)
+        meta_rows.append(
+            (
+                pid,
+                {
+                    "document_id": str(doc_uuid),
+                    "invoice_id": str(inv.id),
+                    "chunk_type": "invoice_summary",
+                    "page_number": inv.page_start,
+                    "supplier_norm": inv.supplier_norm,
+                    "invoice_number_norm": inv.invoice_number_norm,
+                    "currency": inv.currency,
+                    "invoice_date": (
+                        f"{inv.invoice_date.isoformat()}T00:00:00Z" if inv.invoice_date else None
+                    ),
+                    "total": float(inv.total) if inv.total is not None else None,
+                    "text_preview": summary_text[:300],
+                },
+            )
+        )
+
+    if not texts:
+        _record_event(doc_uuid, "index", StageStatus.SKIPPED, message="No text to index")
+        return {"points": 0}
+
+    try:
+        vectors = get_embedding_provider(settings).embed_passages(texts)
+        points = [
+            QdrantPointInput(point_id=pid, vector=vec, payload=payload)
+            for (pid, payload), vec in zip(meta_rows, vectors, strict=True)
+        ]
+        QdrantStore(settings).upsert_points(points)
+        dur = int((time.perf_counter() - t0) * 1000)
+        _record_event(
+            doc_uuid,
+            "index",
+            StageStatus.SUCCEEDED,
+            message=f"Indexed {len(points)} chunks",
+            duration_ms=dur,
+        )
+        return {"points": len(points)}
+    except Exception as exc:
+        logger.warning(
+            "Qdrant indexing failed (non-fatal, marked index_pending)",
+            extra={"document_id": document_id, "error": str(exc)},
+        )
+        _record_event(
+            doc_uuid,
+            "index",
+            StageStatus.RETRY,
+            message=f"index_pending: {str(exc)[:200]}",
+        )
+        retry_fn = getattr(self, "retry", None)
+        if callable(retry_fn):
+            raise retry_fn(exc=exc) from exc
+        return {"points": 0}

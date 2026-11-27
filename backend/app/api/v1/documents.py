@@ -1,8 +1,12 @@
 import base64
+import contextlib
+import re
 from datetime import datetime
+from pathlib import Path
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request, Response, UploadFile, status
+from fastapi.responses import FileResponse
 from sqlalchemy import and_, desc, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,6 +27,8 @@ from app.schemas.documents import (
     DocumentUploadResponse,
     ProcessingEventItem,
     RejectedFileItem,
+    ReprocessRequest,
+    ReprocessResponse,
 )
 from app.services.extraction import render_image_frame_png, render_pdf_page_png
 from app.services.ingestion import (
@@ -31,7 +37,8 @@ from app.services.ingestion import (
     sniff_file,
     stream_upload_to_storage,
 )
-from app.workers.tasks import orchestrate_document
+from app.services.search.qdrant_store import QdrantStore
+from app.workers.tasks import index_document, orchestrate_document
 
 router = APIRouter(
     prefix="/api/v1/documents",
@@ -162,7 +169,9 @@ async def list_documents(
     has_more = len(rows) > limit
     page_rows = rows[:limit]
     next_cursor = (
-        _encode_cursor(page_rows[-1].uploaded_at, page_rows[-1].id) if has_more and page_rows else None
+        _encode_cursor(page_rows[-1].uploaded_at, page_rows[-1].id)
+        if has_more and page_rows
+        else None
     )
 
     return DocumentListResponse(
@@ -189,7 +198,9 @@ async def list_documents(
 
 
 @router.get("/{document_id}", response_model=DocumentDetailResponse)
-async def get_document(document_id: UUID, db: AsyncSession = Depends(get_db)) -> DocumentDetailResponse:
+async def get_document(
+    document_id: UUID, db: AsyncSession = Depends(get_db)
+) -> DocumentDetailResponse:
     doc = await db.get(Document, document_id)
     if doc is None:
         raise NotFoundError("Document not found")
@@ -335,6 +346,84 @@ async def get_page_image(
     return Response(content=png_bytes, media_type="image/png")
 
 
+@router.get("/{document_id}/file")
+async def download_document_file(
+    document_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> FileResponse:
+    doc = await db.get(Document, document_id)
+    if doc is None:
+        raise NotFoundError("Document not found")
+    blob_path = resolve_blob_path(settings.storage_dir, doc.storage_key)
+    if not blob_path.exists():
+        raise NotFoundError("Document file not found in storage")
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", Path(doc.original_name).name) or "document"
+    return FileResponse(
+        path=blob_path,
+        media_type=doc.mime_type,
+        filename=safe_name,
+    )
+
+
+@router.post(
+    "/{document_id}/reprocess",
+    response_model=ReprocessResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def reprocess_document(
+    document_id: UUID,
+    payload: ReprocessRequest | None = None,
+    db: AsyncSession = Depends(get_db),
+) -> ReprocessResponse:
+    req = payload or ReprocessRequest()
+    doc = await db.get(Document, document_id)
+    if doc is None:
+        raise NotFoundError("Document not found")
+
+    target_stage = req.from_stage
+    if target_stage == "auto":
+        succeeded = set(
+            (
+                await db.scalars(
+                    select(ProcessingEvent.stage).where(
+                        ProcessingEvent.document_id == document_id,
+                        ProcessingEvent.status == StageStatus.SUCCEEDED,
+                    )
+                )
+            ).all()
+        )
+        ordered_stages = ("extract_text", "ai_extract", "validate", "index")
+        target_stage = next((s for s in ordered_stages if s not in succeeded), "extract_text")
+
+    doc.status = DocStatus.QUEUED
+    doc.current_stage = target_stage
+    doc.error_code = None
+    doc.error_message = None
+    doc.attempts += 1
+    db.add(
+        ProcessingEvent(
+            document_id=doc.id,
+            stage=target_stage,
+            status=StageStatus.RETRY,
+            message=f"Reprocess requested from {target_stage}",
+        )
+    )
+    await db.commit()
+
+    if target_stage == "index":
+        index_document.delay(str(doc.id))
+    else:
+        orchestrate_document.delay(str(doc.id), req.force_ocr)
+
+    return ReprocessResponse(
+        document_id=doc.id,
+        status=doc.status,
+        from_stage=target_stage,
+        attempts=doc.attempts,
+    )
+
+
 @router.delete("/{document_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_document(
     document_id: UUID,
@@ -348,3 +437,5 @@ async def delete_document(
     await db.delete(doc)
     await db.commit()
     delete_blob(settings.storage_dir, storage_key)
+    with contextlib.suppress(Exception):
+        QdrantStore(settings).delete_document(document_id)

@@ -33,7 +33,9 @@ def make_digital_pdf(path: Path, pages: list[str], *, encrypt_password: str | No
     return path
 
 
-def make_text_image_bytes(text: str, *, size: tuple[int, int] = (800, 300), fmt: str = "PNG") -> bytes:
+def make_text_image_bytes(
+    text: str, *, size: tuple[int, int] = (800, 300), fmt: str = "PNG"
+) -> bytes:
     img = Image.new("RGB", size, color=(255, 255, 255))
     draw = ImageDraw.Draw(img)
     y = 40

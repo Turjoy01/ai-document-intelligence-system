@@ -13,6 +13,9 @@ app/db/__init__.py
 app/db/models.py
 app/db/session.py
 app/schemas/documents.py
+app/schemas/extraction.py
+app/services/ai/normalizers.py
+app/services/ai/prompts.py
 app/services/extraction/__init__.py
 app/services/extraction/images.py
 app/services/extraction/ocr.py

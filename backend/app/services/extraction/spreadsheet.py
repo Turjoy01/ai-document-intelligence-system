@@ -33,7 +33,10 @@ def _detect_header_index(rows: list[list[Any]]) -> int:
 def _is_totals_row(row: list[Any]) -> bool:
     for cell in row[:3]:
         s = _cell_str(cell).lower()
-        if any(s == kw or s.startswith(f"{kw}:") or s.startswith(f"{kw} ") for kw in _TOTAL_KEYWORDS):
+        if any(
+            s == kw or s.startswith(f"{kw}:") or s.startswith(f"{kw} ")
+            for kw in _TOTAL_KEYWORDS
+        ):
             return True
     return False
 
