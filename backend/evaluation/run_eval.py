@@ -122,8 +122,12 @@ def run_evaluation(
             truth_obj = json.loads((dataset_dir / entry["truth_file"]).read_text(encoding="utf-8"))
             t0 = time.perf_counter()
 
-            with fpath.open("rb") as fh:
-                resp = client.post("/api/v1/documents", files={"files": (fpath.name, fh)})
+            for _attempt in range(5):
+                with fpath.open("rb") as fh:
+                    resp = client.post("/api/v1/documents", files={"files": (fpath.name, fh)})
+                if resp.status_code != 429:
+                    break
+                time.sleep(2.5)
             if resp.status_code not in (200, 202):
                 records.append(
                     {

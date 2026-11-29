@@ -57,6 +57,11 @@ async def check_qdrant(qdrant_url: str) -> bool:
         return False
 
 
+@health_router.get("/", response_model=HealthResponse, summary="Root liveness check")
+async def root_health() -> HealthResponse:
+    return HealthResponse(status="ok")
+
+
 @health_router.get("/health", response_model=HealthResponse, summary="Liveness check")
 async def health() -> HealthResponse:
     return HealthResponse(status="ok")

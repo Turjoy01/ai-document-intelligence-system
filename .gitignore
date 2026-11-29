@@ -9,6 +9,8 @@ venv/
 .coverage
 htmlcov/
 .env
+.env.*
+!.env.example
 *.log
 blob_storage/
 backend/evaluation/datasets/
@@ -18,6 +20,7 @@ frontend/.next/
 frontend/out/
 .DS_Store
 Thumbs.db
+hf-docint/
 docpack/
 docs/
 00_README_START_HERE.md

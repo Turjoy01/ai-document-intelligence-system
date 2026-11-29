@@ -8,7 +8,7 @@ from typing import BinaryIO
 
 from fastapi import UploadFile
 
-from app.core.errors import FileTooLargeError
+from app.core.errors import EmptyFileError, FileTooLargeError
 
 _CHUNK_BYTES = 64 * 1024
 
@@ -69,6 +69,8 @@ async def stream_upload_to_storage(
                 )
             hasher.update(chunk)
             await asyncio.to_thread(_write_chunk, tmp_path, chunk)
+        if total == 0:
+            raise EmptyFileError("Uploaded file is empty")
         await asyncio.to_thread(os.replace, tmp_path, final_path)
     except Exception:
         await asyncio.to_thread(_cleanup_tmp, tmp_path)
