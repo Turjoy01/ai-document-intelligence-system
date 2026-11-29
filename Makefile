@@ -1,4 +1,4 @@
-.PHONY: up down logs migrate lint test test-int eval report
+.PHONY: up down logs migrate lint test test-int eval report seed
 
 up:
 	docker compose up -d --build
@@ -27,3 +27,6 @@ eval:
 
 report:
 	docker compose exec api python ../scripts/generate_test_report.py
+
+seed:
+	python scripts/seed.py --api http://localhost:8000

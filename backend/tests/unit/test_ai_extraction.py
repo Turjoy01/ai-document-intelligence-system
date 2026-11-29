@@ -1,14 +1,13 @@
-from decimal import Decimal
 import json
 import os
+from decimal import Decimal
 
 import pytest
-from pydantic import ValidationError
 
 from app.core.config import Settings
 from app.core.errors import LlmInvalidOutputError
 from app.db.models import IssueSeverity, PageSource
-from app.schemas.extraction import Evidence, FieldValue, InvoiceExtraction
+from app.schemas.extraction import Evidence, FieldValue
 from app.services.ai.extractor import (
     extract_invoice_span,
     extract_invoices_from_spreadsheet,
@@ -127,7 +126,8 @@ async def test_extract_three_synthetic_docs_and_truncation() -> None:
     p_trunc = await extract_invoice_span(
         [doc1], span_index=0, llm_provider=provider, settings=short_settings
     )
-    assert "TEXT_TRUNCATED_HEAD_TAIL" in (p_trunc.raw_llm_output or {})["extraction"]["document_notes"]
+    notes = (p_trunc.raw_llm_output or {})["extraction"]["document_notes"]
+    assert "TEXT_TRUNCATED_HEAD_TAIL" in notes
 
 
 @pytest.mark.asyncio

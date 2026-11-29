@@ -23,10 +23,7 @@ from app.services.ai.normalizers import (
     )
 )
 def test_money_round_trip_us_and_parentheses(val: Decimal) -> None:
-    if val < 0:
-        formatted = f"(${abs(val):,.2f})"
-    else:
-        formatted = f"${val:,.2f}"
+    formatted = f"(${abs(val):,.2f})" if val < 0 else f"${val:,.2f}"
     parsed, curr = parse_money(formatted)
     assert parsed == val
     assert curr == "USD"

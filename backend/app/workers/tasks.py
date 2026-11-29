@@ -1,13 +1,16 @@
 import asyncio
+import json
 import logging
 import time
 import uuid
 from datetime import UTC, datetime
 from decimal import Decimal
 
+import redis
 from celery import chord, group
 from sqlalchemy import delete, func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.orm import selectinload
 
 from app.core.config import get_settings
 from app.core.errors import DocIntError
@@ -21,11 +24,14 @@ from app.db.models import (
     IssueSeverity,
     PageSource,
     ProcessingEvent,
+    ReconciliationResult,
     ReviewStatus,
     StageStatus,
     ValidationIssue,
 )
 from app.db.session import SyncSessionLocal
+from app.services.reconciliation import reconcile_invoice_sets
+from app.services.validation import revalidate_invoice_sync
 from app.services.ai import (
     ProcessedInvoice,
     extract_invoice_span,
@@ -323,7 +329,7 @@ def finalize_extraction(_chunk_results: object, document_id: str) -> None:
                 DocumentPage.source == PageSource.OCR,
             )
         ) or 0
-        has_warnings = db.scalar(
+        db.scalar(
             select(func.count())
             .select_from(DocumentPage)
             .where(
@@ -474,6 +480,14 @@ def _upsert_processed_invoice(doc_uuid: uuid.UUID, proc: ProcessedInvoice) -> uu
                     message=iss.message,
                 )
             )
+        db.flush()
+        inv_obj = db.scalar(
+            select(Invoice)
+            .where(Invoice.id == inv_id)
+            .options(selectinload(Invoice.line_items))
+        )
+        if inv_obj is not None:
+            revalidate_invoice_sync(db, inv_obj, get_settings())
         db.commit()
     return inv_id
 
@@ -704,7 +718,10 @@ def finalize_ai_extraction(span_durations: list[int] | None, document_id: str) -
         needs_rev_count = db.scalar(
             select(func.count())
             .select_from(Invoice)
-            .where(Invoice.document_id == doc_uuid, Invoice.review_status == ReviewStatus.NEEDS_REVIEW)
+            .where(
+                Invoice.document_id == doc_uuid,
+                Invoice.review_status == ReviewStatus.NEEDS_REVIEW,
+            )
         ) or 0
         warn_count = db.scalar(
             select(func.count())
@@ -848,3 +865,107 @@ def index_document(self: object, document_id: str) -> dict[str, int]:
         if callable(retry_fn):
             raise retry_fn(exc=exc) from exc
         return {"points": 0}
+
+
+@celery_app.task(name="app.workers.tasks.run_reconciliation_task")
+def run_reconciliation_task(
+    run_id: str,
+    left_document_ids: list[str],
+    right_document_ids: list[str],
+    comparison_type: str,
+    tolerance: str,
+) -> dict[str, int]:
+    """Compare left and right document invoices and persist ReconciliationResult rows."""
+    settings = get_settings()
+    tol = Decimal(tolerance)
+    left_uuids = [uuid.UUID(x) for x in left_document_ids]
+    right_uuids = [uuid.UUID(x) for x in right_document_ids]
+
+    with SyncSessionLocal() as db:
+        left_invs = list(
+            db.scalars(
+                select(Invoice)
+                .where(Invoice.document_id.in_(left_uuids))
+                .options(selectinload(Invoice.line_items))
+            ).all()
+        )
+        right_invs = list(
+            db.scalars(
+                select(Invoice)
+                .where(Invoice.document_id.in_(right_uuids))
+                .options(selectinload(Invoice.line_items))
+            ).all()
+        )
+        rows = reconcile_invoice_sets(
+            left_invs,
+            right_invs,
+            comparison_type=comparison_type,
+            tolerance=tol,
+        )
+        inv_doc_map = {inv.id: inv.document_id for inv in [*left_invs, *right_invs]}
+        issue_code = (
+            "SPREADSHEET_MISMATCH" if comparison_type == "pdf_to_excel" else "CROSS_DOC_MISMATCH"
+        )
+        result_ids: list[str] = []
+        flagged_invs: set[uuid.UUID] = set()
+
+        for row in rows:
+            rec = ReconciliationResult(
+                comparison_type=row.comparison_type,
+                match_key=row.match_key,
+                left_invoice_id=row.left_invoice_id,
+                right_invoice_id=row.right_invoice_id,
+                field=row.field,
+                left_value=row.left_value,
+                right_value=row.right_value,
+                difference=row.difference,
+                status=row.status,
+                requires_review=row.requires_review,
+            )
+            db.add(rec)
+            db.flush()
+            result_ids.append(str(rec.id))
+
+            if row.status == "mismatch":
+                for inv_id in (row.left_invoice_id, row.right_invoice_id):
+                    if inv_id is not None and inv_id in inv_doc_map:
+                        flagged_invs.add(inv_id)
+                        db.add(
+                            ValidationIssue(
+                                document_id=inv_doc_map[inv_id],
+                                invoice_id=inv_id,
+                                rule_code=issue_code,
+                                severity=IssueSeverity.ERROR,
+                                field=row.field,
+                                message=(
+                                    f"Reconciliation mismatch on {row.match_key} "
+                                    f"({row.field}): {row.left_value} vs {row.right_value}"
+                                ),
+                                expected=row.left_value,
+                                actual=row.right_value,
+                            )
+                        )
+
+        if flagged_invs:
+            for inv in db.scalars(select(Invoice).where(Invoice.id.in_(flagged_invs))).all():
+                inv.review_status = ReviewStatus.NEEDS_REVIEW
+        db.commit()
+
+    rclient = redis.from_url(settings.redis_url)
+    try:
+        rclient.setex(
+            f"recon:run:{run_id}",
+            7 * 86400,
+            json.dumps(
+                {
+                    "run_id": run_id,
+                    "status": "completed",
+                    "comparison_type": comparison_type,
+                    "tolerance": tolerance,
+                    "result_ids": result_ids,
+                }
+            ),
+        )
+    finally:
+        rclient.close()
+    return {"results": len(result_ids)}

@@ -1,5 +1,5 @@
-from dataclasses import dataclass
 import re
+from dataclasses import dataclass
 
 from app.schemas.extraction import SegmentationDecision
 from app.services.ai.normalizers import normalize_invoice_number
@@ -50,7 +50,8 @@ async def segment_pages(
     if not pages:
         return []
     if len(pages) == 1:
-        return [InvoiceSpan(span_index=0, page_start=pages[0].page_number, page_end=pages[0].page_number)]
+        pno = pages[0].page_number
+        return [InvoiceSpan(span_index=0, page_start=pno, page_end=pno)]
 
     boundaries: list[tuple[int, bool, str]] = [(0, False, "first_page")]
     prev_cand = _extract_inv_candidate(pages[0].text)

@@ -1,4 +1,4 @@
-from typing import Generic, Literal, TypeVar
+from typing import Literal, TypeVar
 
 from pydantic import BaseModel, Field
 
@@ -12,7 +12,7 @@ class Evidence(BaseModel):
     row: int | None = None
 
 
-class FieldValue(BaseModel, Generic[T]):
+class FieldValue[T](BaseModel):
     value: T | None = None
     raw: str | None = None
     confidence: float = Field(ge=0.0, le=1.0, default=0.0)
