@@ -8,6 +8,7 @@ venv/
 .ruff_cache/
 .coverage
 htmlcov/
+*.egg-info/
 .env
 .env.*
 !.env.example
