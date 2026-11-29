@@ -30,8 +30,6 @@ from app.db.models import (
     ValidationIssue,
 )
 from app.db.session import SyncSessionLocal
-from app.services.reconciliation import reconcile_invoice_sets
-from app.services.validation import revalidate_invoice_sync
 from app.services.ai import (
     ProcessedInvoice,
     extract_invoice_span,
@@ -48,9 +46,11 @@ from app.services.extraction import (
 )
 from app.services.extraction.segmenter import PageInput, segment_pages
 from app.services.ingestion import inspect_pdf_limits, resolve_blob_path
+from app.services.reconciliation import reconcile_invoice_sets
 from app.services.search.chunking import build_invoice_summary_text, chunk_page_text
 from app.services.search.embeddings import get_embedding_provider
 from app.services.search.qdrant_store import QdrantPointInput, QdrantStore, build_point_id
+from app.services.validation import revalidate_invoice_sync
 from app.workers.celery_app import celery_app
 
 logger = logging.getLogger(__name__)

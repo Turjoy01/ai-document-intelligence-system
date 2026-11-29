@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     database_url_sync: str = "postgresql+psycopg://docint:docint@postgres:5432/docint"
     redis_url: str = "redis://redis:6379/0"
     qdrant_url: str = "http://qdrant:6333"
+    qdrant_api_key: str = ""
     qdrant_collection: str = "doc_chunks"
 
     storage_dir: str = "/data/blobs"

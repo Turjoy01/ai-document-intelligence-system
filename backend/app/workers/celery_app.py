@@ -1,3 +1,5 @@
+import ssl
+
 from celery import Celery
 from kombu import Queue
 
@@ -36,4 +38,12 @@ celery_app.conf.update(
     accept_content=["json"],
     timezone="UTC",
     enable_utc=True,
+    **(
+        {
+            "broker_use_ssl": {"ssl_cert_reqs": ssl.CERT_NONE},
+            "redis_backend_use_ssl": {"ssl_cert_reqs": ssl.CERT_NONE},
+        }
+        if settings.redis_url.startswith("rediss://")
+        else {}
+    ),
 )

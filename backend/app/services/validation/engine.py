@@ -1,7 +1,8 @@
 from decimal import Decimal
+from typing import Any
 from uuid import UUID
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import Executable, delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
@@ -84,6 +85,12 @@ def _build_ctx_fields(
     )
 
 
+async def _scalars_list(db: AsyncSession, stmt: Executable) -> list[Any]:
+    res = await db.scalars(stmt)
+    rows = res.all()
+    return list(rows) if isinstance(rows, (list, tuple)) else []
+
+
 async def revalidate_invoice_async(
     db: AsyncSession,
     inv: Invoice,
@@ -91,43 +98,47 @@ async def revalidate_invoice_async(
 ) -> list[ValidationIssue]:
     exact_dups: list[UUID] = []
     if inv.supplier_norm and inv.invoice_number_norm:
-        exact_dups = list(
-            (
-                await db.scalars(
-                    select(Invoice.id).where(
-                        Invoice.id != inv.id,
-                        Invoice.supplier_norm == inv.supplier_norm,
-                        Invoice.invoice_number_norm == inv.invoice_number_norm,
-                    )
-                )
-            ).all()
-        )
+        exact_dups = [
+            x
+            for x in await _scalars_list(
+                db,
+                select(Invoice.id).where(
+                    Invoice.id != inv.id,
+                    Invoice.supplier_norm == inv.supplier_norm,
+                    Invoice.invoice_number_norm == inv.invoice_number_norm,
+                ),
+            )
+            if isinstance(x, UUID)
+        ]
 
     possible_dups: list[UUID] = []
     if inv.supplier_norm and inv.total is not None and inv.invoice_date is not None:
-        possible_dups = list(
-            (
-                await db.scalars(
-                    select(Invoice.id).where(
-                        Invoice.id != inv.id,
-                        Invoice.supplier_norm == inv.supplier_norm,
-                        Invoice.invoice_date == inv.invoice_date,
-                        Invoice.total == inv.total,
-                        Invoice.invoice_number_norm != inv.invoice_number_norm,
-                    )
-                )
-            ).all()
-        )
+        possible_dups = [
+            x
+            for x in await _scalars_list(
+                db,
+                select(Invoice.id).where(
+                    Invoice.id != inv.id,
+                    Invoice.supplier_norm == inv.supplier_norm,
+                    Invoice.invoice_date == inv.invoice_date,
+                    Invoice.total == inv.total,
+                    Invoice.invoice_number_norm != inv.invoice_number_norm,
+                ),
+            )
+            if isinstance(x, UUID)
+        ]
 
     min_ocr: Decimal | None = None
     if inv.page_start is not None and inv.page_end is not None:
-        min_ocr = await db.scalar(
+        raw_min = await db.scalar(
             select(func.min(DocumentPage.ocr_confidence)).where(
                 DocumentPage.document_id == inv.document_id,
                 DocumentPage.page_number >= inv.page_start,
                 DocumentPage.page_number <= inv.page_end,
             )
         )
+        if isinstance(raw_min, Decimal):
+            min_ocr = raw_min
 
     ctx = _build_ctx_fields(inv, settings, exact_dups, possible_dups, min_ocr)
     rule_issues = validate_invoice(inv, ctx)
@@ -153,20 +164,24 @@ async def revalidate_invoice_async(
         )
     await db.flush()
 
-    all_issues = list(
-        (await db.scalars(select(ValidationIssue).where(ValidationIssue.invoice_id == inv.id))).all()
-    )
+    all_issues = [
+        x
+        for x in await _scalars_list(
+            db, select(ValidationIssue).where(ValidationIssue.invoice_id == inv.id)
+        )
+        if isinstance(x, ValidationIssue)
+    ]
     inv.review_status = compute_review_status(inv, all_issues, settings.review_conf_threshold)
 
     doc = await db.get(Document, inv.document_id)
     if doc is not None and doc.status != DocStatus.FAILED:
-        inv_statuses = list(
-            (
-                await db.scalars(
-                    select(Invoice.review_status).where(Invoice.document_id == inv.document_id)
-                )
-            ).all()
-        )
+        inv_statuses = [
+            x
+            for x in await _scalars_list(
+                db, select(Invoice.review_status).where(Invoice.document_id == inv.document_id)
+            )
+            if isinstance(x, ReviewStatus)
+        ]
         unresolved = (
             await db.scalar(
                 select(func.count())
@@ -178,7 +193,8 @@ async def revalidate_invoice_async(
             )
             or 0
         )
-        doc.status = _aggregate_doc_status(inv_statuses, unresolved)
+        if isinstance(unresolved, int):
+            doc.status = _aggregate_doc_status(inv_statuses, unresolved)
     return all_issues
 
 

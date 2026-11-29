@@ -65,11 +65,46 @@ def _inv(**kwargs: object) -> Invoice:
 @pytest.mark.parametrize(
     ("subtotal", "tax", "discount", "other", "total", "expect_fail"),
     [
-        (Decimal("100.00"), Decimal("10.00"), Decimal("0.00"), Decimal("0.00"), Decimal("110.00"), False),
-        (Decimal("0.10"), Decimal("0.20"), Decimal("0.00"), Decimal("0.00"), Decimal("0.30"), False),
-        (Decimal("100.00"), Decimal("10.00"), Decimal("0.00"), Decimal("0.00"), Decimal("110.01"), False),
-        (Decimal("100.00"), Decimal("10.00"), Decimal("0.00"), Decimal("0.00"), Decimal("110.02"), True),
-        (Decimal("100.00"), Decimal("10.00"), Decimal("5.00"), Decimal("2.50"), Decimal("107.50"), False),
+        (
+            Decimal("100.00"),
+            Decimal("10.00"),
+            Decimal("0.00"),
+            Decimal("0.00"),
+            Decimal("110.00"),
+            False,
+        ),
+        (
+            Decimal("0.10"),
+            Decimal("0.20"),
+            Decimal("0.00"),
+            Decimal("0.00"),
+            Decimal("0.30"),
+            False,
+        ),
+        (
+            Decimal("100.00"),
+            Decimal("10.00"),
+            Decimal("0.00"),
+            Decimal("0.00"),
+            Decimal("110.01"),
+            False,
+        ),
+        (
+            Decimal("100.00"),
+            Decimal("10.00"),
+            Decimal("0.00"),
+            Decimal("0.00"),
+            Decimal("110.02"),
+            True,
+        ),
+        (
+            Decimal("100.00"),
+            Decimal("10.00"),
+            Decimal("5.00"),
+            Decimal("2.50"),
+            Decimal("107.50"),
+            False,
+        ),
         (None, Decimal("10.00"), None, None, Decimal("110.00"), False),
     ],
 )
@@ -171,7 +206,10 @@ def test_invalid_date_rule() -> None:
 
 
 def test_review_status_policy_and_full_engine() -> None:
-    inv = _inv(invoice_date=date.today() - timedelta(days=5))
+    inv = _inv(
+        invoice_date=date.today() - timedelta(days=5),
+        due_date=date.today() + timedelta(days=10),
+    )
     issues = validate_invoice(inv, ValidationContext())
     assert issues == []
     assert compute_review_status(inv, issues, 0.80) == ReviewStatus.AUTO_OK

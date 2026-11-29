@@ -137,7 +137,8 @@ class DateInFutureRule:
     rule_code = "DATE_IN_FUTURE"
 
     def check(self, invoice: Invoice, ctx: ValidationContext) -> list[RuleIssue]:
-        if invoice.invoice_date is not None and invoice.invoice_date > ctx.today + timedelta(days=1):
+        limit = ctx.today + timedelta(days=1)
+        if invoice.invoice_date is not None and invoice.invoice_date > limit:
             return [
                 RuleIssue(
                     rule_code=self.rule_code,
@@ -349,7 +350,11 @@ class LowConfidenceRule:
             entry = meta.get(fname)
             if isinstance(entry, dict):
                 conf = entry.get("confidence")
-                if isinstance(conf, (int, float)) and conf < 0.6 and getattr(invoice, fname) is not None:
+                if (
+                    isinstance(conf, (int, float))
+                    and conf < 0.6
+                    and getattr(invoice, fname) is not None
+                ):
                     issues.append(
                         RuleIssue(
                             rule_code=self.rule_code,

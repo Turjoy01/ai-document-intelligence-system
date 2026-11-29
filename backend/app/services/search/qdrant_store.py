@@ -53,7 +53,11 @@ class QdrantStore:
     def __init__(self, settings: Settings, client: QdrantClient | None = None) -> None:
         self._collection = settings.qdrant_collection
         self._dim = settings.embedding_dim
-        self._client = client or QdrantClient(url=settings.qdrant_url, timeout=5)
+        self._client = client or QdrantClient(
+            url=settings.qdrant_url,
+            api_key=settings.qdrant_api_key or None,
+            timeout=5,
+        )
 
     def ensure_collection(self) -> None:
         if not self._client.collection_exists(self._collection):
